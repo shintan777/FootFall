@@ -1,245 +1,100 @@
-"""People Counter."""
-"""
- Copyright (c) 2018 Intel Corporation.
- Permission is hereby granted, free of charge, to any person obtaining
- a copy of this software and associated documentation files (the
- "Software"), to deal in the Software without restriction, including
- without limitation the rights to use, copy, modify, merge, publish,
- distribute, sublicense, and/or sell copies of the Software, and to
- permit person to whom the Software is furnished to do so, subject to
- the following conditions:
- The above copyright notice and this permission notice shall be
- included in all copies or substantial portions of the Software.
- THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
- LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
- OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
- WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-"""
-
-
+import cv2 as cv
 import os
-import sys
+import queue
 import time
-import socket
-import json
-import cv2
 
-import logging as log
-import paho.mqtt.client as mqtt
+from threading import Thread
 
-from argparse import ArgumentParser
-from inference import Network
+from detection import detect, DetectorAPI
+from mannequin import remove_mannequin
+from utils.misc import get_box, read_py_config, preprocess_image, clear_detections
+from utils.video import MulticamCapture
+from pprint import pprint
 
+MODEL_PATH = "detector/frozen_inference_graph.pb"
 
-# MQTT server environment variables
-HOSTNAME = socket.gethostname()
-IPADDRESS = socket.gethostbyname(HOSTNAME)
-MQTT_HOST = IPADDRESS
-MQTT_PORT = 3001
-MQTT_KEEPALIVE_INTERVAL = 60
+class FramesThreadBody:
+    def __init__(self, capture, max_queue_length=2):
+        self.process = True
+        self.frames_queue = queue.Queue()
+        self.capture = capture
+        self.max_queue_length = max_queue_length
 
-
-def build_argparser():
-    """
-    Parse command line arguments.
-
-    :return: command line arguments
-    """
-    parser = ArgumentParser()
-    parser.add_argument("-m", "--model", required=True, type=str,
-                        help="Path to an xml file with a trained model.")
-    parser.add_argument("-i", "--input", required=True, type=str,
-                        help="Path to image or video file")
-    parser.add_argument("-l", "--cpu_extension", required=False, type=str,
-                        default=None,
-                        help="MKLDNN (CPU)-targeted custom layers."
-                             "Absolute path to a shared library with the"
-                             "kernels impl.")
-    parser.add_argument("-d", "--device", type=str, default="CPU",
-                        help="Specify the target device to infer on: "
-                             "CPU, GPU, FPGA or MYRIAD is acceptable. Sample "
-                             "will look for a suitable plugin for device "
-                             "specified (CPU by default)")
-    parser.add_argument("-pt", "--prob_threshold", type=float, default=0.5,
-                        help="Probability threshold for detections filtering"
-                        "(0.5 by default)")
-    return parser
+    def __call__(self):
+        while self.process:
+            if self.frames_queue.qsize() > self.max_queue_length:
+                time.sleep(0.1)
+            has_frames, frames = self.capture.get_frames()
+            if not has_frames and self.frames_queue.empty():
+                self.process = False
+                break
+            if has_frames:
+                self.frames_queue.put(frames)
 
 
-# def connect_mqtt():
-#     # Connect to the MQTT client
-#     client = mqtt.Client()
-#     client.connect(MQTT_HOST, MQTT_PORT, MQTT_KEEPALIVE_INTERVAL)
-
-#     return client
- 
-def getBox(frame,output_result,prob_threshold, width, height):
-    counter=0
-    start_point = None
-    end_point = None 
-    color = (0, 255, 0)
-    thickness = 1
-    for box in output_result[0][0]:
-        if box[2] > prob_threshold:
-            start_point = (int(box[3] * width), int(box[4] * height))
-            end_point = (int(box[5] * width), int(box[6] * height))
-            frame = cv2.rectangle(frame, start_point, end_point, color,thickness)
-            counter+=1
-    return frame, counter
-    
-def infer_on_stream(args):
-    """
-    Initialize the inference network, stream video to network,
-    and output stats and video.
-
-    :param args: Command line arguments parsed by `build_argparser()`
-    :param client: MQTT client
-    :return: None
-    """
-    
-    # Input arguments
-    DEVICE = args.device
-    CPUEXTENSION = args.cpu_extension
-    inp = args.input
-    # Initialise the class
-    infer_network = Network()
-    
-    #Load the model through `infer_network`
-    infer_network.load_model(args.model, DEVICE, CPUEXTENSION)
-    network_shape = infer_network.get_input_shape()
-
-    # Set Probability threshold for detections
-    prob_threshold = args.prob_threshold
-    
-    # Handle the input stream
-    single_image_mode = False
-    if inp == 'CAM':
-        inp = 0
-    elif inp.endswith('.jpg') or inp.endswith('.bmp'):
-        single_image_mode = True
-    else:
-        if not os.path.isfile(inp):
-            raise Exception("File doesn't exist")
+def get_video_writer(output):
+    if output is None:
+        return None
+    video_output_size = (1920 // capture.get_num_sources(), 1080)
+    fourcc = cv.VideoWriter_fourcc(*'MJPG')
+    return cv.VideoWriter("resources"+ os.sep + output, fourcc, 24.0, video_output_size)
 
 
-    cap = cv2.VideoCapture(inp)
-    cap.open(inp)
+def main(input_urls, prob_threshold=0.6, output=None):
 
-    # Grab the shape of the input 
-    width = int(cap.get(3))
-    height = int(cap.get(4))
+    ids = {}
+    odapi = DetectorAPI(path_to_ckpt=MODEL_PATH)
+    capture = MulticamCapture(input_urls)
+    thread_body = FramesThreadBody(capture, max_queue_length=len(capture.captures) * 2)
+    frames_thread = Thread(target=thread_body)
+    frames_thread.start()
 
-    fourcc = cv2.VideoWriter_fourcc(*'MJPG')
-    out = cv2.VideoWriter('output.avi', fourcc, 20.0, (width, height))
+    itr = 0
+    clear_detections()
+    # output_video = get_video_writer(output)
+    while cv.waitKey(1) != 27 and thread_body.process:
+        # start = time.time()
+        try:
+            frames = thread_body.frames_queue.get_nowait()
+        except queue.Empty:
+            frames = None
 
+        if frames is None:
+            continue
 
-    # initlise some variable 
-    report,counter,counter_prev,duration_prev = 0,0,0,0
-    counter_total,dur,request_id = 0,0,0
-    # times = []
+        # to_yield = []
+        # if itr % 5 == 0:
+        for i,frame in enumerate(frames):
+            frame = cv.resize(frame, (480, 360))
 
-    while cap.isOpened():
-        flag, frame = cap.read()
-        if not flag:
-            break
+            frame, frame_count, cur_ids, ids = detect(frame, odapi, ids)
+            ids = remove_mannequin(ids)
 
-        image = cv2.resize(frame, (network_shape[3], network_shape[2]))
-        image = image.transpose((2,0,1))
-        image = image.reshape(1, *image.shape)
-
-        duration_report = None
-        #inf_start = time.time()
-        infer_network.exec_net(image)
-
-        if infer_network.wait() == 0:
-            # curr_time = time.time() - inf_start
-            # Results of the output layer of the network
-            output_results = infer_network.get_output()
-            #Extract any desired stats from the results 
-            #Update the frame to include detected bounding boxes
-            boxxed, pointer = getBox(frame, output_results, prob_threshold, width, height)
-
-            # print("curr inference time", curr_time)
-            # times.append(curr_time)
-
-            #Calculate and send relevant information on 
-            # current_count, total_count and duration to the MQTT server
-            # Topic "person": keys of "count" and "total"
-            # Topic "person/duration": key of "duration"
-
-            if pointer != counter:
-                counter_prev = counter
-                counter = pointer
-                if dur >= 3:
-                    duration_prev = dur
-                    dur = 0
+            for id, box in cur_ids.items():
+                flag = ids[id][1]
+                if flag == 1 or flag == -1:
+                    cv.rectangle(frame,(box[1],box[0]),(box[3],box[2]),(255,0,0),2)
+                    frame = cv.putText(frame, str(id), (box[1],box[0]), cv.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2, cv.LINE_AA)
                 else:
-                    dur = duration_prev + dur
-                    duration_prev = 0
-            else:
-                dur += 1
-                if dur >= 3:
-                    report = counter
-                    if dur == 3 and counter > counter_prev:
-                        counter_total += counter - counter_prev
-                    elif dur == 3 and counter < counter_prev:
-                        duration_report = int((duration_prev / 10.0) * 1000)
-
-            print('person\n', 'count:', report,'\ttotal:', counter_total )
-            # client.publish('person',
-            #                payload=json.dumps({
-            #                    'count': report, 
-            #                    'total': counter_total
-            #                    }),
-            #                qos=0, 
-            #                retain=False
-            #                )
-
-            if duration_report is not None:
-                print('person duration:', duration_report)
-            #     client.publish('person/duration',
-            #                    payload=json.dumps({
-            #                        'duration': duration_report
-            #                        }),
-            #                    qos=0, 
-            #                    retain=False
-            #                    )
-
-            # Send frame to the ffmpeg server
-            # sys.stdout.buffer.write(boxxed)
-            # sys.stdout.flush()
-            out.write(boxxed)
-
-            if single_image_mode:
-                cv2.imwrite('output.jpg', boxxed)
-
-    cap.release()
-    out.release()
-    cv2.destroyAllWindows()
-    # print("Average time :", sum(times)/len(times))
-def main():
-    """
-    Load the network and parse the output.
-
-    :return: None
-    """
-    # Grab command line args
-    args = build_argparser().parse_args()
-    # Connect to the MQTT server
-    # client = connect_mqtt()
-    # Perform inference on the input stream
+                    cv.rectangle(frame,(box[1],box[0]),(box[3],box[2]),(0,0,255),2)
+                    frame_count -= 1
     
-    infer_on_stream(args)
+            count = frame_count
+            ret, jpeg = cv.imencode('.jpg', frame)
+            frames[i] = [jpeg, count]
+
+            # to_yield = frames[:]
+
+        # if output_video:
+        #     # TODO: Concat frames and write output
+        #     # vis = concat(frames)
+        #     output_video.write(cv.resize(vis, video_output_size))
+
+        yield frames
+
+    thread_body.process = False
+    frames_thread.join()
 
 
-if __name__ == '__main__':
-    main()
-    
-"""
-TO run : 
-python main.py -i resources/Pedestrian_Detect_2_1_1.mp4 -m intel/person-detection-retail-0013/FP16/person-detection-retail-0013.xml -l /opt/intel/openvino/deployment_tools/inference_engine/lib/intel64/libcpu_extension_sse4.so -d CPU -pt 0.6 | ffmpeg -v warning -f rawvideo -pixel_format bgr24 -video_size 768x432 -framerate 24 -i - http://0.0.0.0:3004/fac.ffm
-
-"""
+if __name__ == "__main__":
+    raise NotImplementedError("Please use flask app.")
